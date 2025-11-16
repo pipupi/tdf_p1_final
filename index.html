@@ -1,0 +1,314 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ESP32 → Variable Font (Effects)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root{ --wght:600; --wdth:110; --slnt:-5; }
+    body{ margin:0; background:#0a163f; color:#fff; font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+
+    /* 让标题区域占满整屏宽；字号受 --fsize 控制，未设置时走原始 clamp */
+    #title{
+      font-family:"Roboto Flex",system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+      font-size:var(--fsize, clamp(40px,9vw,120px));
+      line-height:1.05;
+      font-variation-settings:"wght" var(--wght),"wdth" var(--wdth),"slnt" var(--slnt);
+      transition: font-variation-settings .05s linear;
+      text-align:center;
+      display:block;
+      width:100vw;
+      margin:20px auto;
+      white-space:nowrap;
+      overflow:hidden;
+    }
+
+    .wrap{ max-width:960px; margin:20px auto; padding:0 16px; text-align:center; }
+
+    .panel{
+      display:flex; gap:8px; flex-wrap:wrap; align-items:center;
+      background:rgba(255,255,255,.08); padding:10px; border-radius:10px;
+      overflow:hidden;
+    }
+    button{ padding:8px 12px; border:none; border-radius:8px; font:inherit; cursor:pointer; }
+    .chip{ background:rgba(255,255,255,.1); padding:6px 10px; border-radius:999px; font-size:12px; }
+    .mono{ font-family:ui-monospace,Menlo,Consolas,monospace; }
+
+    /* 字体选择 UI：搜索 + 下拉 */
+    .font-ui{ display:flex; gap:8px; flex:1 1 360px; min-width:260px; }
+    #fontSearch, #fontSelect{
+      padding:8px 10px; border-radius:8px; border:none; font:inherit; max-width:100%;
+    }
+    #fontSearch{ flex:1 1 40%; }
+    #fontSelect{ flex:1 1 60%; }
+
+    /* 新增：字号数值框 */
+    .size-ui{ display:flex; align-items:center; gap:6px; }
+    .size-ui label{ font-size:12px; opacity:.8; }
+    #fontSize{
+      width:96px; padding:8px 10px; border-radius:8px; border:none; font:inherit;
+      text-align:right;
+    }
+
+    #log{ background:rgba(0,0,0,.35); padding:10px; border-radius:8px; font-family:ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; max-height:200px; overflow:auto; }
+    .ok{ color:#7CFFB6 } .warn{ color:#FFD26A } .err{ color:#FF7A7A }
+  </style>
+</head>
+<body>
+  <!-- 标题占满整屏宽；contenteditable 可直接输入 -->
+  <div id="title" contenteditable="true">variable fonts = fun</div>
+
+  <div class="wrap">
+    <div class="panel">
+      <button id="btn">🔌 Connect</button>
+      <button id="btnClose" disabled>Disconnect</button>
+
+      <!-- 搜索 + 下拉（递归列出 .ttf） -->
+      <div class="font-ui">
+        <input id="fontSearch" placeholder="Search .ttf (e.g. MaxiRound / Variable)" disabled />
+        <select id="fontSelect" disabled>
+          <option value="">Select a .ttf (recursive)</option>
+        </select>
+      </div>
+
+      <!-- 选目录 -->
+      <button id="pickDir">📁 Pick Folder</button>
+
+      <!-- 新增：字号数值框（px） -->
+      <div class="size-ui">
+        <label for="fontSize">Size (px)</label>
+        <input id="fontSize" type="number" min="16" max="512" step="1" placeholder="px" />
+      </div>
+
+      <span id="status" class="chip mono warn">status: idle</span>
+      <span class="chip mono">wght=<span id="wVal">600</span></span>
+      <span class="chip mono">wdth=<span id="dVal">110</span></span>
+      <span class="chip mono">slnt=<span id="sVal">-5</span></span>
+      <span class="chip mono">fx=<span id="fxVal">---</span></span>
+    </div>
+
+    <div id="log"></div>
+  </div>
+
+  <script>
+    // ===== Config =====
+    const BAUD = 38400;
+    const WGHT = {min:100, max:1000};
+    const WDTH = {min:25, max:151};
+    const SLNT = {min:-10, max:0};
+    const G_LSB = 16384;
+    const AX_RANGE=1.5, AY_RANGE=1.5;
+    const ALPHA=0.35;
+
+    // ===== UI refs =====
+    const statusEl=document.getElementById('status');
+    const wEl=document.getElementById('wVal');
+    const dEl=document.getElementById('dVal');
+    const sEl=document.getElementById('sVal');
+    const fxEl=document.getElementById('fxVal');
+    const btn=document.getElementById('btn');
+    const btnClose=document.getElementById('btnClose');
+    const logEl=document.getElementById('log');
+    const titleEl=document.getElementById('title');
+
+    const pickDirBtn=document.getElementById('pickDir');
+    const fontSelect=document.getElementById('fontSelect');
+    const fontSearch=document.getElementById('fontSearch');
+
+    // 新增：字号输入框
+    const fontSizeInput=document.getElementById('fontSize');
+
+    const setCSS=(name,val)=>document.documentElement.style.setProperty(name,val);
+    const setStatus=(msg,cls='ok')=>{
+      statusEl.textContent='status: '+msg; statusEl.className='chip mono '+cls;
+    };
+
+    // helpers
+    const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+    const map=(x,a,b,c,d)=>c+clamp((x-a)/(b-a),0,1)*(d-c);
+    const smooth=(p,x)=>p==null?x:ALPHA*x+(1-ALPHA)*p;
+
+    // state
+    let port, reader, readableClosed;
+    let ema={ax:null,ay:null,az:null};
+
+    // ====== 字体选择状态 ======
+    let dirHandle=null;
+    const fontHandles=new Map(); // key: path, value: FileSystemFileHandle
+    let fontKeys=[];            // 用于搜索过滤
+    let currentFontURL=null;
+
+    // 初始化：读取当前计算字号，填入数值框
+    window.addEventListener('DOMContentLoaded', ()=>{
+      const px = Math.round(parseFloat(getComputedStyle(titleEl).fontSize));
+      fontSizeInput.value = px;
+    });
+
+    // 监听字号变化：写入 CSS 变量 --fsize（px）
+    fontSizeInput.addEventListener('input', ()=>{
+      const v = Number(fontSizeInput.value);
+      if(!Number.isFinite(v)) return;
+      const px = clamp(v, Number(fontSizeInput.min)||16, Number(fontSizeInput.max)||512);
+      fontSizeInput.value = px;
+      setCSS('--fsize', px + 'px');
+    });
+
+    pickDirBtn.addEventListener('click', pickFolder);
+    fontSelect.addEventListener('change', () => {
+      const key=fontSelect.value;
+      if(!key) return;
+      loadFontFromHandle(fontHandles.get(key)).catch(e=>setStatus('font load error: '+e.message,'err'));
+    });
+
+    fontSearch.addEventListener('input', () => {
+      const q = fontSearch.value.trim().toLowerCase();
+      rebuildOptions(q);
+    });
+
+    async function pickFolder(){
+      try{
+        if(!('showDirectoryPicker' in window)){
+          setStatus('Directory Picker not supported','err'); return;
+        }
+        dirHandle=await window.showDirectoryPicker();
+        setStatus('scanning folder…','ok');
+        fontHandles.clear(); fontKeys=[];
+        fontSelect.innerHTML='<option value="">Select a .ttf (recursive)</option>';
+        await scanDirRecursive(dirHandle, '');
+        fontKeys=[...fontHandles.keys()];
+        fontSelect.disabled = fontHandles.size===0;
+        fontSearch.disabled = fontHandles.size===0;
+        setStatus(fontHandles.size?`found ${fontHandles.size} .ttf`:'no .ttf found', fontHandles.size?'ok':'warn');
+        rebuildOptions(fontSearch.value.trim().toLowerCase());
+      }catch(e){
+        setStatus('folder pick canceled','warn');
+      }
+    }
+
+    async function scanDirRecursive(handle, prefix){
+      for await (const [name, entry] of handle.entries()){
+        if(entry.kind==='file' && name.toLowerCase().endsWith('.ttf')){
+          const key = prefix + name;
+          fontHandles.set(key, entry);
+        }else if(entry.kind==='directory'){
+          await scanDirRecursive(entry, prefix + name + '/');
+        }
+      }
+    }
+
+    function rebuildOptions(query){
+      const cur = fontSelect.value;
+      fontSelect.innerHTML='<option value="">Select a .ttf (recursive)</option>';
+      const list = query
+        ? fontKeys.filter(k=>k.toLowerCase().includes(query))
+        : fontKeys;
+      for(const key of list){
+        const opt=document.createElement('option');
+        opt.value=key; opt.textContent=key;
+        fontSelect.appendChild(opt);
+      }
+      if(list.includes(cur)) fontSelect.value=cur;
+    }
+
+    async function loadFontFromHandle(fileHandle){
+      const file=await fileHandle.getFile();
+      const url=URL.createObjectURL(file);
+      if(currentFontURL){ try{ URL.revokeObjectURL(currentFontURL); }catch{} }
+      currentFontURL=url;
+
+      const ff=new FontFace('PickedVF', `url(${url}) format("truetype-variations")`);
+      await ff.load();
+      document.fonts.add(ff);
+      titleEl.style.fontFamily = '"PickedVF", system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+      setStatus('font loaded: '+file.name,'ok');
+    }
+
+    // ===== Serial buttons =====
+    btn.addEventListener('click', connect);
+    btnClose.addEventListener('click', disconnect);
+
+    if(!('serial'in navigator)){
+      setStatus('Web Serial not supported','err'); btn.disabled=true;
+    }
+
+    async function connect(){
+      try{
+        port=await navigator.serial.requestPort();
+        await port.open({baudRate:BAUD});
+        setStatus('port open','ok');
+        btn.disabled=true; btnClose.disabled=false;
+        readLoop();
+      }catch(e){setStatus('error:'+e.message,'err');}
+    }
+    async function disconnect(){
+      if(reader){await reader.cancel(); reader=null;}
+      if(readableClosed){await readableClosed.catch(()=>{});}
+      if(port){await port.close(); port=null;}
+      setStatus('port closed','warn');
+      btn.disabled=false; btnClose.disabled=true;
+    }
+
+    async function readLoop(){
+      const textDecoder=new TextDecoderStream();
+      readableClosed=port.readable.pipeTo(textDecoder.writable);
+      reader=textDecoder.readable.getReader();
+      let buffer='';
+      setStatus('reading…','ok');
+      while(port&&reader){
+        const {value,done}=await reader.read().catch(()=>({done:true}));
+        if(done||!value) break;
+        buffer+=value;
+        let idx;
+        while((idx=buffer.indexOf('\n'))>=0){
+          const line=buffer.slice(0,idx).trim(); buffer=buffer.slice(idx+1);
+          if(line.length) handleLine(line);
+        }
+      }
+    }
+
+    function handleLine(line){
+      logEl.textContent=line; // show last line
+      if(!line.includes("raw a/g")) return;
+      const parts=line.replace(/.*raw a\/g:\s*/,'').trim().split(/\s+/);
+      if(parts.length<6) return;
+      const val=s=>s==='off'?null:Number(s);
+      const ax=val(parts[0]), ay=val(parts[1]), az=val(parts[2]);
+      if(ax!=null) ema.ax=smooth(ema.ax,ax);
+      if(ay!=null) ema.ay=smooth(ema.ay,ay);
+      if(az!=null) ema.az=smooth(ema.az,az);
+      if(ema.ax==null||ema.ay==null||ema.az==null) return;
+      const ax_g=clamp(ema.ax/G_LSB,-AX_RANGE,AX_RANGE);
+      const ay_g=clamp(ema.ay/G_LSB,-AY_RANGE,AY_RANGE);
+      const az_g=ema.az/G_LSB;
+      const dz_g=clamp(az_g-1.0,-1.2,1.2);
+      let w=Math.round(map(ax_g,-AX_RANGE,AX_RANGE,WGHT.min,WGHT.max));
+      let d=Math.round(map(ay_g,-AY_RANGE,AY_RANGE,WDTH.min,WDTH.max));
+      let s=Math.round(map(dz_g,-1.2,1.2,SLNT.min,SLNT.max)*100)/100;
+
+      // === 解析三个按钮模式 ===
+      let wave=false,sine=false,jitter=false;
+      if(parts.length>=9){
+        wave=parts[6]==='1';
+        sine=parts[7]==='1';
+        jitter=parts[8]==='1';
+      }
+      fxEl.textContent=`${wave?'W':'-'}${sine?'S':'-'}${jitter?'J':'-'}`;
+
+      // === 应用特效 ===
+      const t=performance.now()/1000; // 时间因子（放慢 5 倍）
+      if(wave){ w += Math.sin(t)*200; }     // weight 大幅波动
+      if(sine){ d += Math.sin(t+1)*40; }    // width 小幅周期
+      if(jitter){ s += (Math.random()-0.5)*4; } // slant 抖动
+
+      // clamp back
+      w=clamp(w,WGHT.min,WGHT.max);
+      d=clamp(d,WDTH.min,WDTH.max);
+      s=clamp(s,SLNT.min,SLNT.max);
+
+      setCSS('--wght',w); wEl.textContent=w;
+      setCSS('--wdth',d); dEl.textContent=d;
+      setCSS('--slnt',s); sEl.textContent=s;
+    }
+  </script>
+</body>
+</html>
